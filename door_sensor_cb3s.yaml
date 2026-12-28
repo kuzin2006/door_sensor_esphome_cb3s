@@ -1,0 +1,357 @@
+# ESPHome firmware for the Tuya door sensor board WG-PCB68-V7 (CB3S / BK7231N).
+# Replaces the stock oem_bk7231n_gate_magnet 1.0.10. Version v0.3, date 28.12.2026
+
+substitutions:
+  name: door-sensor
+  friendly_name: Door Sensor
+  # Root of all state and command topics of this device.
+  mqtt_prefix: door_sensor
+  # Must match the discovery prefix in Home Assistant's MQTT integration.
+  hass_discovery_prefix: homeassistant
+  heartbeat: 8h
+  connect_timeout: 20s
+  # P22 high = open is an assumption: check with a multimeter, set "true" if reversed.
+  door_inverted: "false"
+  # Divider ratio. Calibrate: multimeter voltage / reported voltage * 2.0
+  battery_multiply: "2.0"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.12.2
+  on_boot:
+    # Before Wi-Fi starts (250): its driver clears the wake status register.
+    - priority: 300
+      then:
+        - lambda: |-
+            // LibreTiny does not latch the wake pin, so read the registers like the stock app does.
+            auto *wake_status = reinterpret_cast<volatile uint32_t *>(0x00800128);
+            const uint32_t armed_high = *reinterpret_cast<volatile uint32_t *>(0x00800124);
+            const bool rtc_wake = *reinterpret_cast<volatile uint32_t *>(0x0080011C) & (1UL << 8);
+            const uint32_t pins = *wake_status;
+            *wake_status = 0xFFFFFFFF;
+
+            const bool door_wake = !rtc_wake && (pins & (1UL << 22));
+            const bool button_wake = !rtc_wake && (pins & (1UL << 20));
+            // Armed for HIGH means the pin was LOW when we went to sleep.
+            const bool was_open = !(armed_high & (1UL << 22)) != ${door_inverted};
+            const bool is_open = id(door).state;
+
+            id(missed_pulse) = door_wake && was_open == is_open;
+            if (door_wake && (is_open || !was_open))
+              id(openings) += 1;
+            id(wake_reason) = rtc_wake ? "timer" : door_wake ? "door" : button_wake ? "button" : "power-on";
+
+            // Measure at rest: Wi-Fi current makes the battery voltage sag.
+            id(battery_sense).turn_on();
+            delay_microseconds_safe(50000);
+            id(battery_voltage).update();
+            id(battery_sense).turn_off();
+    - priority: -200
+      then:
+        - component.update: openings_sensor
+        - component.update: wake_reason_sensor
+        - script.execute: report_and_sleep
+        - if:
+            condition:
+              binary_sensor.is_on: button
+            then:
+              - script.execute: check_hold
+
+bk72xx:
+  board: cb3s
+
+logger:
+  level: INFO
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Fixed address and remembered AP: less time awake on every event.
+  fast_connect: true
+  manual_ip:
+    static_ip: !secret static_ip
+    gateway: !secret gateway
+    subnet: !secret subnet
+    dns1: !secret gateway
+  reboot_timeout: 0s
+  # Only reachable in maintenance mode, normal wakes are shorter than this.
+  ap:
+    ssid: ${friendly_name} Setup
+    password: !secret ap_password
+    ap_timeout: 60s
+
+captive_portal:
+
+mqtt:
+  broker: !secret mqtt_broker
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  topic_prefix: ${mqtt_prefix}
+  discovery: true
+  discovery_prefix: ${hass_discovery_prefix}
+  # Retained, so entities survive a Home Assistant restart while the sensor sleeps.
+  discovery_retain: true
+  # The default IDs repeat on every ESPHome device; MAC-based ones stay unique.
+  discovery_unique_id_generator: mac
+  # Skips the esphome/discover topics, the address is static anyway.
+  discover_ip: false
+  reboot_timeout: 0s
+  log_topic: null
+  # Empty = no availability topic, so Home Assistant keeps the last state during sleep.
+  birth_message:
+  will_message:
+  shutdown_message:
+
+globals:
+  - id: openings
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: failed_wakes
+    type: uint8_t
+    restore_value: true
+    initial_value: "0"
+  - id: missed_pulse
+    type: bool
+    initial_value: "false"
+  - id: wake_reason
+    type: std::string
+    initial_value: '"power-on"'
+
+deep_sleep:
+  id: sleeper
+  sleep_duration: ${heartbeat}
+  # Safety net if the script ever stalls; maintenance mode blocks it.
+  run_duration: 2min
+  wakeup_pin:
+    - pin:
+        number: P22
+        allow_other_uses: true
+      wakeup_pin_mode: INVERT_WAKEUP
+    # INVERT also here: a jammed button must not wake the chip in a loop.
+    - pin:
+        number: P20
+        mode: INPUT_PULLUP
+        inverted: true
+        allow_other_uses: true
+      wakeup_pin_mode: INVERT_WAKEUP
+
+output:
+  - platform: gpio
+    id: battery_sense
+    pin: P14
+  - platform: gpio
+    id: led_output
+    pin: P26
+
+light:
+  - platform: binary
+    id: led
+    output: led_output
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+sensor:
+  - platform: adc
+    id: battery_voltage
+    name: Battery Voltage
+    pin: P23
+    samples: 10
+    update_interval: never
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    # Home Assistant marks the sensor unavailable after three missed heartbeats.
+    expire_after: 25h
+    filters:
+      - multiply: ${battery_multiply}
+  - platform: copy
+    source_id: battery_voltage
+    name: Battery
+    unit_of_measurement: "%"
+    device_class: battery
+    accuracy_decimals: 0
+    expire_after: 25h
+    filters:
+      # Approximate curve for two alkaline AAA cells at rest; adjust for NiMH.
+      - calibrate_linear:
+          method: exact
+          datapoints:
+            - 1.8 -> 0
+            - 2.0 -> 5
+            - 2.2 -> 15
+            - 2.4 -> 30
+            - 2.6 -> 50
+            - 2.8 -> 75
+            - 3.0 -> 100
+      - clamp:
+          min_value: 0
+          max_value: 100
+  - platform: template
+    id: openings_sensor
+    name: Openings
+    icon: mdi:counter
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: never
+    lambda: return id(openings);
+  - platform: template
+    id: connect_time
+    name: Connect Time
+    unit_of_measurement: s
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    update_interval: never
+
+text_sensor:
+  - platform: template
+    id: wake_reason_sensor
+    name: Wake Reason
+    entity_category: diagnostic
+    update_interval: never
+    lambda: return id(wake_reason);
+
+binary_sensor:
+  - platform: gpio
+    id: door
+    # The replay script publishes to .../binary_sensor/door/state: rename both together.
+    name: Door
+    device_class: door
+    qos: 1
+    pin:
+      number: P22
+      mode: INPUT
+      inverted: ${door_inverted}
+      allow_other_uses: true
+    on_press:
+      - globals.set:
+          id: openings
+          value: !lambda return id(openings) + 1;
+      - component.update: openings_sensor
+    on_state:
+      - script.execute: report_and_sleep
+  - platform: gpio
+    id: button
+    pin:
+      number: P20
+      mode: INPUT_PULLUP
+      inverted: true
+      allow_other_uses: true
+    filters:
+      - delayed_off: 30ms
+    on_press:
+      - script.execute: check_hold
+
+switch:
+  - platform: template
+    id: maintenance
+    name: Maintenance Mode
+    icon: mdi:wrench
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    # Retained, so a sleeping sensor picks the command up on its next wake.
+    command_retain: true
+    on_turn_on:
+      - deep_sleep.prevent: sleeper
+      - light.turn_on: led
+      - script.execute: maintenance_timeout
+    on_turn_off:
+      - script.stop: maintenance_timeout
+      - light.turn_off: led
+      - deep_sleep.allow: sleeper
+      - script.execute: report_and_sleep
+
+script:
+  - id: report_and_sleep
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            mqtt.connected:
+          timeout: ${connect_timeout}
+      - if:
+          condition:
+            mqtt.connected:
+          then:
+            - if:
+                condition:
+                  lambda: return !id(connect_time).has_state();
+                then:
+                  - sensor.template.publish:
+                      id: connect_time
+                      state: !lambda return millis() / 1000.0f;
+            - globals.set:
+                id: failed_wakes
+                value: "0"
+            # Entity states go out here; a retained maintenance command arrives here.
+            - delay: 1s
+            - if:
+                condition:
+                  lambda: return id(missed_pulse);
+                then:
+                  - script.execute: replay_missed_pulse
+                  - script.wait: replay_missed_pulse
+          else:
+            - lambda: |-
+                // Retry after an outage: 5 min, 30 min, 2 h, then back to the normal heartbeat.
+                static const uint32_t RETRY_MIN[] = {5, 30, 120};
+                if (id(failed_wakes) < 3) {
+                  id(sleeper).set_sleep_duration(RETRY_MIN[id(failed_wakes)] * 60000UL);
+                  id(failed_wakes) += 1;
+                }
+      - wait_until:
+          condition:
+            binary_sensor.is_off: button
+          timeout: 10s
+      - if:
+          condition:
+            switch.is_off: maintenance
+          then:
+            - deep_sleep.enter: sleeper
+
+  - id: replay_missed_pulse
+    mode: single
+    then:
+      - globals.set:
+          id: missed_pulse
+          value: "false"
+      - mqtt.publish:
+          topic: ${mqtt_prefix}/binary_sensor/door/state
+          payload: !lambda 'return id(door).state ? "OFF" : "ON";'
+          qos: 1
+          retain: true
+      - delay: 500ms
+      - mqtt.publish:
+          topic: ${mqtt_prefix}/binary_sensor/door/state
+          payload: !lambda 'return id(door).state ? "ON" : "OFF";'
+          qos: 1
+          retain: true
+      - delay: 300ms
+
+  - id: check_hold
+    mode: single
+    then:
+      - wait_until:
+          condition:
+            binary_sensor.is_off: button
+          timeout: 3s
+      - if:
+          condition:
+            binary_sensor.is_on: button
+          then:
+            - switch.turn_on: maintenance
+
+  - id: maintenance_timeout
+    mode: restart
+    then:
+      - delay: 15min
+      # Drop the retained command, otherwise every wake would start maintenance again.
+      - mqtt.publish:
+          topic: ${mqtt_prefix}/switch/maintenance_mode/command
+          payload: ""
+          retain: true
+      - switch.turn_off: maintenance

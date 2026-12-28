@@ -1,0 +1,11 @@
+# Secrets and ESPHome build output
+secrets.yaml
+.esphome/
+
+# Raw originals stay local: photos carry GPS data, flash dumps carry device keys
+/*.bin
+/*.jpg
+/*.png
+
+# macOS
+.DS_Store
