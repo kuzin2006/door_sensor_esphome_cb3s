@@ -13,7 +13,7 @@ substitutions:
   # P22 high = open is an assumption: check with a multimeter, set "true" if reversed.
   door_inverted: "false"
   # Divider ratio. Calibrate: multimeter voltage / reported voltage * 2.0
-  battery_multiply: "2.0"
+  battery_multiply: "12.22"
 
 esphome:
   name: ${name}
